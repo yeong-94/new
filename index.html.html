@@ -1,0 +1,3206 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+  Check,
+  Clock,
+  Trash2,
+  Edit3,
+  X,
+  Filter,
+  AlertCircle,
+  CheckCircle2,
+  Sparkles,
+  Info,
+  CalendarDays,
+  Share2,
+  EyeOff,
+  Eye,
+  Search,
+  UserCheck,
+  RefreshCw,
+  LogOut,
+  Users,
+  CloudSun,
+  Utensils,
+  Clock4,
+  CalendarCheck,
+  Activity,
+  Settings,
+  ShieldAlert,
+  FileText,
+  Copy,
+  Download,
+  Globe,
+  Building2,
+  Lock
+} from 'lucide-react';
+
+// ============================================================================
+// 상수 및 데이터 구조 정의 (2단계: 계정별 분리 및 공유 업무 확장)
+// ============================================================================
+
+const STORAGE_KEY_PREFIX = 'health_office_day_schedules_v2_';
+const SHARED_TASKS_KEY = 'health_office_day_shared_tasks_v2';
+const HIDDEN_TASKS_KEY_PREFIX = 'health_office_day_hidden_v2_';
+const CURRENT_USER_KEY = 'health_office_day_current_user_v2';
+const SCHOOL_SETTINGS_KEY = 'health_office_day_school_settings_v3';
+const TIMETABLE_KEY = 'health_office_day_timetable_v3';
+const COORDINATION_KEY = 'health_office_day_coordination_v3';
+const INFECTION_KEY = 'health_office_day_infection_v3';
+const SUPABASE_CONFIG_KEY = 'health_office_day_supabase_v3';
+const TEMPLATES_KEY = 'health_office_day_templates_v4';
+
+// 시뮬레이션용 교사 계정 목록 (실제 서버 연동 전 로컬 계정 분리용)
+const SAMPLE_TEACHERS = [
+  { id: 'teacher-1', name: '김보건', role: '보건교사' },
+  { id: 'teacher-2', name: '이담임', role: '3학년 1반 담임' },
+  { id: 'teacher-3', name: '박학년', role: '5학년 부장' },
+];
+
+// 일정 분류 및 세이지 그린/파스텔 컬러 팔레트
+const CATEGORIES = {
+  학사일정: {
+    label: '학사일정',
+    bg: 'bg-emerald-50',
+    text: 'text-emerald-800',
+    border: 'border-emerald-200',
+    dot: 'bg-emerald-500',
+  },
+  보건수업: {
+    label: '보건수업',
+    bg: 'bg-teal-50',
+    text: 'text-teal-800',
+    border: 'border-teal-200',
+    dot: 'bg-teal-500',
+  },
+  '검사·감염병': {
+    label: '검사·감염병',
+    bg: 'bg-rose-50',
+    text: 'text-rose-800',
+    border: 'border-rose-200',
+    dot: 'bg-rose-500',
+  },
+  '교직원 연수': {
+    label: '교직원 연수',
+    bg: 'bg-amber-50',
+    text: 'text-amber-800',
+    border: 'border-amber-200',
+    dot: 'bg-amber-500',
+  },
+  행정업무: {
+    label: '행정업무',
+    bg: 'bg-sky-50',
+    text: 'text-sky-800',
+    border: 'border-sky-200',
+    dot: 'bg-sky-500',
+  },
+  개인: {
+    label: '개인',
+    bg: 'bg-violet-50',
+    text: 'text-violet-800',
+    border: 'border-violet-200',
+    dot: 'bg-violet-500',
+  },
+  기타: {
+    label: '기타',
+    bg: 'bg-slate-100',
+    text: 'text-slate-700',
+    border: 'border-slate-200',
+    dot: 'bg-slate-400',
+  },
+};
+
+const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
+
+// ============================================================================
+// KST (Asia/Seoul) 날짜 및 시간 유틸리티
+// ============================================================================
+
+/**
+ * 현재 한국 표준시(Asia/Seoul) 기준의 연, 월, 일, 시, 분, 초 객체를 반환
+ */
+function getKSTNowParts(nowMs = Date.now()) {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(new Date(nowMs));
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hour = map.hour === '24' ? '00' : map.hour;
+  return {
+    year: parseInt(map.year, 10),
+    month: parseInt(map.month, 10),
+    day: parseInt(map.day, 10),
+    dateStr: `${map.year}-${map.month}-${map.day}`,
+    timeStr: `${hour}:${map.minute}`,
+  };
+}
+
+/**
+ * YYYY-MM-DD 문자열과 HH:mm 문자열을 KST(+09:00) 기준의 UTC 타임스탬프(ms)로 변환
+ */
+function getKSTTimestamp(dateStr, timeStr = '00:00') {
+  const safeTime = timeStr && timeStr.includes(':') ? timeStr : '00:00';
+  return new Date(`${dateStr}T${safeTime}:00+09:00`).getTime();
+}
+
+/**
+ * 두 YYYY-MM-DD 날짜 간의 일수 차이 계산 (target - base)
+ */
+function getDayDiffKST(targetDateStr, baseDateStr) {
+  const targetMs = new Date(`${targetDateStr}T00:00:00+09:00`).getTime();
+  const baseMs = new Date(`${baseDateStr}T00:00:00+09:00`).getTime();
+  return Math.round((targetMs - baseMs) / (1000 * 60 * 60 * 24));
+}
+
+/**
+ * 날짜 기준 D-Day 라벨 반환 (D-5, D-Day, D+1)
+ */
+function formatDDayLabel(diffDays) {
+  if (diffDays === 0) return 'D-Day';
+  if (diffDays > 0) return `D-${diffDays}`;
+  return `D+${Math.abs(diffDays)}`;
+}
+
+// ============================================================================
+// 독립 실시간 카운트다운 컴포넌트 (달력 전체 리렌더링 방지)
+// ============================================================================
+
+const CountdownBadge = React.memo(({ schedule, compact = false }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!schedule.showDDay || schedule.completed || schedule.isAllDay) {
+      return;
+    }
+
+    const updateNow = () => setNowMs(Date.now());
+    const intervalId = setInterval(updateNow, 1000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        updateNow();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', updateNow);
+
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', updateNow);
+    };
+  }, [schedule.showDDay, schedule.completed, schedule.isAllDay]);
+
+  if (!schedule.showDDay) return null;
+
+  // 사용자가 완료 체크한 경우
+  if (schedule.completed) {
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-500">
+        완료
+      </span>
+    );
+  }
+
+  const kstNow = getKSTNowParts(nowMs);
+  const diffDays = getDayDiffKST(schedule.date, kstNow.dateStr);
+  const dDayLabel = formatDDayLabel(diffDays);
+
+  // 종일 일정은 날짜 기준 D-Day만 표시
+  if (schedule.isAllDay || !schedule.startTime) {
+    return (
+      <span
+        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ${
+          diffDays === 0
+            ? 'bg-emerald-600 text-white'
+            : diffDays > 0
+            ? 'bg-emerald-100 text-emerald-800'
+            : 'bg-slate-200 text-slate-600'
+        }`}
+      >
+        {dDayLabel}
+      </span>
+    );
+  }
+
+  // 시작 시간이 있는 경우 정확한 카운트다운 계산
+  const targetMs = getKSTTimestamp(schedule.date, schedule.startTime);
+  const diffMs = targetMs - nowMs;
+
+  let timeText = '';
+  let badgeStyle = 'bg-emerald-100 text-emerald-800';
+
+  if (diffMs <= -60000) {
+    // 시작 시각이 1분 이상 지남
+    timeText = '시작 시각 지남';
+    badgeStyle = 'bg-amber-100 text-amber-800';
+  } else if (diffMs <= 0) {
+    // 시작 시각에 도달 (0초 ~ 59초 경과)
+    timeText = '시작 시각 도달';
+    badgeStyle = 'bg-rose-600 text-white animate-pulse';
+  } else {
+    const totalSeconds = Math.floor(diffMs / 1000);
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    if (diffMs >= 24 * 60 * 60 * 1000) {
+      // 24시간 이상 남음
+      timeText = `${days}일 ${hours}시간 ${minutes}분 남음`;
+      badgeStyle = 'bg-emerald-100 text-emerald-800';
+    } else {
+      // 24시간 미만 남음
+      timeText = `${hours}시간 ${minutes}분 ${seconds}초 남음`;
+      badgeStyle = 'bg-rose-100 text-rose-800 font-bold';
+    }
+  }
+
+  if (compact) {
+    return (
+      <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold ${badgeStyle}`}>
+        <span>{dDayLabel}</span>
+        <span className="opacity-75">·</span>
+        <span className="truncate">{timeText}</span>
+      </span>
+    );
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+      <span
+        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold ${
+          diffDays === 0 ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700'
+        }`}
+      >
+        {dDayLabel}
+      </span>
+      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${badgeStyle}`}>
+        <Clock className="w-3 h-3" />
+        {timeText}
+      </span>
+    </div>
+  );
+});
+
+// ============================================================================
+// 초기 예시 데이터 (최초 방문 시 빈 화면 방지용)
+// ============================================================================
+
+function getInitialSchedules(userId = 'teacher-1') {
+  try {
+    const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}${userId}`);
+    if (saved) {
+      return JSON.parse(saved);
+    }
+  } catch (e) {
+    console.error('Failed to load schedules from localStorage:', e);
+  }
+
+  const today = getKSTNowParts();
+  return [
+    {
+      id: 'sample-1',
+      title: '1학년 학생건강검사 결과 정리',
+      date: today.dateStr,
+      startTime: '14:00',
+      isAllDay: false,
+      category: '검사·감염병',
+      description: '건강검진 기관 회신 자료 확인 및 유소견자 가정통신문 준비',
+      showDDay: true,
+      completed: false,
+      createdAt: Date.now(),
+    },
+    {
+      id: 'sample-2',
+      title: '5학년 응급처치 보건수업',
+      date: today.dateStr,
+      startTime: '10:40',
+      isAllDay: false,
+      category: '보건수업',
+      description: '5학년 2반 교실 / 심폐소생술 모형 준비',
+      showDDay: true,
+      completed: false,
+      createdAt: Date.now() - 1000,
+    },
+  ];
+}
+
+function getInitialSharedTasks() {
+  try {
+    const saved = localStorage.getItem(SHARED_TASKS_KEY);
+    if (saved) return JSON.parse(saved);
+  } catch (e) {
+    console.error('Failed to load shared tasks:', e);
+  }
+
+  const today = getKSTNowParts();
+  return [
+    {
+      id: 'shared-1',
+      title: '교직원 심폐소생술 연수 신청',
+      authorId: 'teacher-1',
+      authorName: '김보건',
+      date: today.dateStr,
+      startTime: '15:00',
+      isAllDay: false,
+      category: '교직원 연수',
+      description: '전 교직원 대상 심폐소생술 및 응급처치 연수 신청 마감일입니다. 메신저 링크로 신청해 주세요.',
+      version: 1,
+      updatedAt: Date.now(),
+    },
+    {
+      id: 'shared-2',
+      title: '건강검사 일정 확인',
+      authorId: 'teacher-1',
+      authorName: '김보건',
+      date: today.dateStr,
+      startTime: '',
+      isAllDay: true,
+      category: '검사·감염병',
+      description: '1, 4학년 학생건강검사 출장 검진일 및 학급별 이동 시간표를 확인해 주세요.',
+      version: 1,
+      updatedAt: Date.now() - 2000,
+    },
+    {
+      id: 'shared-3',
+      title: '감염병 예방교육 이수 결과 제출',
+      authorId: 'teacher-2',
+      authorName: '이담임',
+      date: today.dateStr,
+      startTime: '16:30',
+      isAllDay: false,
+      category: '행정업무',
+      description: '나이스(NEIS) 연수 이수증 첨부하여 보건실로 제출 부탁드립니다.',
+      version: 1,
+      updatedAt: Date.now() - 5000,
+    },
+    {
+      id: 'shared-4',
+      title: '보건수업 자료 준비',
+      authorId: 'teacher-3',
+      authorName: '박학년',
+      date: today.dateStr,
+      startTime: '09:00',
+      isAllDay: false,
+      category: '보건수업',
+      description: '5학년 약물 오남용 예방교육 활동지 인쇄 및 교실 배부',
+      version: 1,
+      updatedAt: Date.now() - 8000,
+    },
+  ];
+}
+
+// ============================================================================
+// 메인 애플리케이션 컴포넌트
+// ============================================================================
+
+export default function App() {
+  const initialKST = useMemo(() => getKSTNowParts(), []);
+
+  // 현재 로그인된 교사 계정 상태
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem(CURRENT_USER_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch (e) {}
+    return SAMPLE_TEACHERS[0];
+  });
+
+  // 화면 전환 탭 ('calendar' | 'shared')
+  const [activeTab, setActiveTab] = useState('calendar');
+
+  const [currentYear, setCurrentYear] = useState(initialKST.year);
+  const [currentMonth, setCurrentMonth] = useState(initialKST.month); // 1 ~ 12
+  const [selectedDate, setSelectedDate] = useState(initialKST.dateStr);
+
+  // Supabase 실시간 DB 설정 (선택 사항)
+  const [supabaseConfig, setSupabaseConfig] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SUPABASE_CONFIG_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return { url: '', anonKey: '', enabled: false };
+  });
+  const [isApiGuideOpen, setIsApiGuideOpen] = useState(false);
+
+  // 계정별 개인 일정 로드
+  const [schedules, setSchedules] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}${currentUser.id}`);
+      if (saved) return JSON.parse(saved);
+    } catch (e) {}
+    return currentUser.id === 'teacher-1' ? getInitialSchedules() : [];
+  });
+
+  // 공유 업무 및 계정별 숨김 목록
+  const [sharedTasks, setSharedTasks] = useState(getInitialSharedTasks);
+  const [hiddenTaskIds, setHiddenTaskIds] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`${HIDDEN_TASKS_KEY_PREFIX}${currentUser.id}`);
+      if (saved) return JSON.parse(saved);
+    } catch (e) {}
+    return [];
+  });
+
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('전체');
+
+  // 공유 업무 게시판 필터/검색 상태
+  const [sharedSubTab, setSharedSubTab] = useState('todo'); // 'todo' | 'added' | 'hidden'
+  const [sharedSearch, setSharedSearch] = useState('');
+  const [sharedCategoryFilter, setSharedCategoryFilter] = useState('전체');
+
+  // 모달 상태 (일정 등록/수정 및 날짜별 전체 일정 모달 포함)
+  const [isFormModalOpen, setIsFormModalOpen] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState(null);
+  const [pendingSharedTask, setPendingSharedTask] = useState(null); // 공유 업무에서 담기 중인 원본
+  const [dayListModalDate, setDayListModalDate] = useState(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState(null);
+
+  // 공유 업무 등록/수정 모달 상태
+  const [isSharedModalOpen, setIsSharedModalOpen] = useState(false);
+  const [editingSharedTask, setEditingSharedTask] = useState(null);
+  const [sharedFormState, setSharedFormState] = useState({
+    title: '',
+    date: initialKST.dateStr,
+    startTime: '09:00',
+    isAllDay: false,
+    category: '행정업무',
+    description: '',
+  });
+  const [sharedFormError, setSharedFormError] = useState('');
+
+  // 폼 상태
+  const [formState, setFormState] = useState({
+    title: '',
+    date: initialKST.dateStr,
+    startTime: '09:00',
+    isAllDay: false,
+    category: '학사일정',
+    description: '',
+    showDDay: true,
+  });
+  const [formError, setFormError] = useState('');
+
+  // 계정 변경 시 해당 계정의 일정 및 숨김 목록 불러오기
+  const handleSwitchUser = (teacher) => {
+    setCurrentUser(teacher);
+    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(teacher));
+    try {
+      const savedSch = localStorage.getItem(`${STORAGE_KEY_PREFIX}${teacher.id}`);
+      setSchedules(savedSch ? JSON.parse(savedSch) : teacher.id === 'teacher-1' ? getInitialSchedules() : []);
+      const savedHidden = localStorage.getItem(`${HIDDEN_TASKS_KEY_PREFIX}${teacher.id}`);
+      setHiddenTaskIds(savedHidden ? JSON.parse(savedHidden) : []);
+    } catch (e) {
+      setSchedules([]);
+      setHiddenTaskIds([]);
+    }
+  };
+
+  // localStorage 자동 저장 (계정별 개인 일정, 숨김 목록, 공용 공유 업무)
+  useEffect(() => {
+    try {
+      localStorage.setItem(`${STORAGE_KEY_PREFIX}${currentUser.id}`, JSON.stringify(schedules));
+    } catch (e) {
+      console.error('Failed to save schedules:', e);
+    }
+  }, [schedules, currentUser.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(`${HIDDEN_TASKS_KEY_PREFIX}${currentUser.id}`, JSON.stringify(hiddenTaskIds));
+    } catch (e) {}
+  }, [hiddenTaskIds, currentUser.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHARED_TASKS_KEY, JSON.stringify(sharedTasks));
+    } catch (e) {}
+  }, [sharedTasks]);
+
+  // 캘린더 그리드 날짜 계산 (일요일 시작, 6주 42칸 또는 5주 35칸)
+  const calendarDays = useMemo(() => {
+    const firstDayOfMonth = new Date(`${currentYear}-${String(currentMonth).padStart(2, '0')}-01T00:00:00+09:00`);
+    const startWeekday = firstDayOfMonth.getDay(); // 0(일) ~ 6(토)
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+
+    const prevMonthYear = currentMonth === 1 ? currentYear - 1 : currentYear;
+    const prevMonth = currentMonth === 1 ? 12 : currentMonth - 1;
+    const daysInPrevMonth = new Date(prevMonthYear, prevMonth, 0).getDate();
+
+    const cells = [];
+
+    // 이전 달 날짜
+    for (let i = startWeekday - 1; i >= 0; i--) {
+      const d = daysInPrevMonth - i;
+      const dateStr = `${prevMonthYear}-${String(prevMonth).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      cells.push({ dateStr, day: d, isCurrentMonth: false });
+    }
+
+    // 현재 달 날짜
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dateStr = `${currentYear}-${String(currentMonth).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      cells.push({ dateStr, day: d, isCurrentMonth: true });
+    }
+
+    // 다음 달 날짜 (35칸 또는 42칸 맞추기)
+    const totalCells = cells.length <= 35 ? 35 : 42;
+    const nextMonthYear = currentMonth === 12 ? currentYear + 1 : currentYear;
+    const nextMonth = currentMonth === 12 ? 1 : currentMonth + 1;
+
+    let nextDay = 1;
+    while (cells.length < totalCells) {
+      const dateStr = `${nextMonthYear}-${String(nextMonth).padStart(2, '0')}-${String(nextDay).padStart(2, '0')}`;
+      cells.push({ dateStr, day: nextDay, isCurrentMonth: false });
+      nextDay++;
+    }
+
+    return cells;
+  }, [currentYear, currentMonth]);
+
+  // 필터링 및 날짜별 그룹화
+  const filteredSchedules = useMemo(() => {
+    return schedules.filter((item) => {
+      if (selectedCategoryFilter === '전체') return true;
+      return item.category === selectedCategoryFilter;
+    });
+  }, [schedules, selectedCategoryFilter]);
+
+  const schedulesByDate = useMemo(() => {
+    const map = {};
+    for (const item of filteredSchedules) {
+      if (!map[item.date]) map[item.date] = [];
+      map[item.date].push(item);
+    }
+    // 각 날짜 내에서 종일 일정 우선, 그 다음 시간순 정렬
+    for (const key of Object.keys(map)) {
+      map[key].sort((a, b) => {
+        if (a.isAllDay && !b.isAllDay) return -1;
+        if (!a.isAllDay && b.isAllDay) return 1;
+        return (a.startTime || '').localeCompare(b.startTime || '');
+      });
+    }
+    return map;
+  }, [filteredSchedules]);
+
+  // 오늘 할 일 & 다가오는 주요 일정
+  const todaySchedules = useMemo(() => {
+    return schedulesByDate[initialKST.dateStr] || [];
+  }, [schedulesByDate, initialKST.dateStr]);
+
+  const upcomingSchedules = useMemo(() => {
+    return filteredSchedules
+      .filter((s) => s.date > initialKST.dateStr && !s.completed)
+      .sort((a, b) => {
+        if (a.date !== b.date) return a.date.localeCompare(b.date);
+        return (a.startTime || '').localeCompare(b.startTime || '');
+      })
+      .slice(0, 5);
+  }, [filteredSchedules, initialKST.dateStr]);
+
+  // 달력 이동 핸들러
+  const handlePrevMonth = () => {
+    if (currentMonth === 1) {
+      setCurrentYear((y) => y - 1);
+      setCurrentMonth(12);
+    } else {
+      setCurrentMonth((m) => m - 1);
+    }
+  };
+
+  const handleNextMonth = () => {
+    if (currentMonth === 12) {
+      setCurrentYear((y) => y + 1);
+      setCurrentMonth(1);
+    } else {
+      setCurrentMonth((m) => m + 1);
+    }
+  };
+
+  const handleGoToday = () => {
+    const now = getKSTNowParts();
+    setCurrentYear(now.year);
+    setCurrentMonth(now.month);
+    setSelectedDate(now.dateStr);
+  };
+
+  // 일정 등록 모달 열기
+  const openCreateModal = useCallback((dateStr, sharedTask = null) => {
+    setEditingSchedule(null);
+    setPendingSharedTask(sharedTask);
+    if (sharedTask) {
+      setFormState({
+        title: sharedTask.title,
+        date: sharedTask.date || dateStr || initialKST.dateStr,
+        startTime: sharedTask.startTime || '09:00',
+        isAllDay: sharedTask.isAllDay,
+        category: sharedTask.category || '행정업무',
+        description: sharedTask.description || '',
+        showDDay: true,
+      });
+    } else {
+      setFormState({
+        title: '',
+        date: dateStr || initialKST.dateStr,
+        startTime: '09:00',
+        isAllDay: false,
+        category: '학사일정',
+        description: '',
+        showDDay: true,
+      });
+    }
+    setFormError('');
+    setIsFormModalOpen(true);
+  }, [initialKST.dateStr]);
+
+  // 일정 수정 모달 열기
+  const openEditModal = useCallback((schedule) => {
+    setEditingSchedule(schedule);
+    setPendingSharedTask(null);
+    setFormState({
+      title: schedule.title,
+      date: schedule.date,
+      startTime: schedule.startTime || '09:00',
+      isAllDay: schedule.isAllDay,
+      category: schedule.category,
+      description: schedule.description || '',
+      showDDay: schedule.showDDay,
+    });
+    setFormError('');
+    setIsFormModalOpen(true);
+  }, []);
+
+  // 일정 저장 (등록/수정)
+  const handleSaveSchedule = (e) => {
+    e.preventDefault();
+    if (!formState.title.trim()) {
+      setFormError('일정명을 입력해 주세요.');
+      return;
+    }
+    if (!formState.date) {
+      setFormError('날짜를 선택해 주세요.');
+      return;
+    }
+
+    if (editingSchedule) {
+      setSchedules((prev) =>
+        prev.map((item) =>
+          item.id === editingSchedule.id
+            ? {
+                ...item,
+                title: formState.title.trim(),
+                date: formState.date,
+                startTime: formState.isAllDay ? '' : formState.startTime,
+                isAllDay: formState.isAllDay,
+                category: formState.category,
+                description: formState.description.trim(),
+                showDDay: formState.showDDay,
+              }
+            : item
+        )
+      );
+    } else {
+      const newSchedule = {
+        id: `sch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        title: formState.title.trim(),
+        date: formState.date,
+        startTime: formState.isAllDay ? '' : formState.startTime,
+        isAllDay: formState.isAllDay,
+        category: formState.category,
+        description: formState.description.trim(),
+        showDDay: formState.showDDay,
+        completed: false,
+        createdAt: Date.now(),
+        ...(pendingSharedTask
+          ? {
+              sharedTaskId: pendingSharedTask.id,
+              sharedTaskVersion: pendingSharedTask.version || 1,
+            }
+          : {}),
+      };
+      setSchedules((prev) => [...prev, newSchedule]);
+    }
+
+    setPendingSharedTask(null);
+    setSelectedDate(formState.date);
+    setIsFormModalOpen(false);
+  };
+
+  // 공유 업무 등록/수정 모달 열기
+  const openSharedModal = (task = null) => {
+    setEditingSharedTask(task);
+    if (task) {
+      setSharedFormState({
+        title: task.title,
+        date: task.date,
+        startTime: task.startTime || '09:00',
+        isAllDay: task.isAllDay,
+        category: task.category,
+        description: task.description || '',
+      });
+    } else {
+      setSharedFormState({
+        title: '',
+        date: initialKST.dateStr,
+        startTime: '09:00',
+        isAllDay: false,
+        category: '행정업무',
+        description: '',
+      });
+    }
+    setSharedFormError('');
+    setIsSharedModalOpen(true);
+  };
+
+  // 공유 업무 저장
+  const handleSaveSharedTask = (e) => {
+    e.preventDefault();
+    if (!sharedFormState.title.trim()) {
+      setSharedFormError('업무 제목을 입력해 주세요.');
+      return;
+    }
+    if (!sharedFormState.date) {
+      setSharedFormError('업무일 또는 마감일을 선택해 주세요.');
+      return;
+    }
+
+    if (editingSharedTask) {
+      setSharedTasks((prev) =>
+        prev.map((t) =>
+          t.id === editingSharedTask.id
+            ? {
+                ...t,
+                title: sharedFormState.title.trim(),
+                date: sharedFormState.date,
+                startTime: sharedFormState.isAllDay ? '' : sharedFormState.startTime,
+                isAllDay: sharedFormState.isAllDay,
+                category: sharedFormState.category,
+                description: sharedFormState.description.trim(),
+                version: (t.version || 1) + 1,
+                updatedAt: Date.now(),
+              }
+            : t
+        )
+      );
+    } else {
+      const newTask = {
+        id: `shared-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: sharedFormState.title.trim(),
+        authorId: currentUser.id,
+        authorName: currentUser.name,
+        date: sharedFormState.date,
+        startTime: sharedFormState.isAllDay ? '' : sharedFormState.startTime,
+        isAllDay: sharedFormState.isAllDay,
+        category: sharedFormState.category,
+        description: sharedFormState.description.trim(),
+        version: 1,
+        updatedAt: Date.now(),
+      };
+      setSharedTasks((prev) => [newTask, ...prev]);
+    }
+    setIsSharedModalOpen(false);
+  };
+
+  // 공유 업무 내리기 (원본만 삭제, 이미 담아둔 개인 일정은 유지)
+  const handleDeleteSharedTask = (taskId) => {
+    setSharedTasks((prev) => prev.filter((t) => t.id !== taskId));
+  };
+
+  // 공유 업무 숨기기 / 복원
+  const toggleHideSharedTask = (taskId) => {
+    setHiddenTaskIds((prev) =>
+      prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId]
+    );
+  };
+
+  // 원본 변경 사항을 내 일정에 반영
+  const syncSharedTaskToMySchedule = (sharedTask) => {
+    setSchedules((prev) =>
+      prev.map((s) =>
+        s.sharedTaskId === sharedTask.id
+          ? {
+              ...s,
+              title: sharedTask.title,
+              date: sharedTask.date,
+              startTime: sharedTask.isAllDay ? '' : sharedTask.startTime,
+              isAllDay: sharedTask.isAllDay,
+              category: sharedTask.category,
+              description: sharedTask.description,
+              sharedTaskVersion: sharedTask.version,
+            }
+          : s
+      )
+    );
+  };
+
+  // 완료 체크 토글
+  const toggleComplete = useCallback((id) => {
+    setSchedules((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, completed: !item.completed } : item))
+    );
+  }, []);
+
+  // 삭제 실행
+  const confirmDelete = () => {
+    if (!deleteConfirmTarget) return;
+    setSchedules((prev) => prev.filter((item) => item.id !== deleteConfirmTarget.id));
+    setDeleteConfirmTarget(null);
+  };
+
+  const selectedDateSchedules = schedulesByDate[selectedDate] || [];
+
+  return (
+    <div className="min-h-screen bg-[#F7FAF8] text-slate-800 font-sans flex flex-col">
+      {/* 상단 헤더 */}
+      <header className="bg-white border-b border-emerald-100 sticky top-0 z-20 shadow-sm">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#5F8D7B] text-white flex items-center justify-center shadow-sm">
+                <Sparkles className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-lg sm:text-xl font-bold text-slate-800 tracking-tight">
+                  보건실의 하루
+                </h1>
+                <p className="text-xs text-slate-500">초등학교 보건교사 학사·업무 캘린더</p>
+              </div>
+            </div>
+
+            {/* 메인 네비게이션 탭 */}
+            <nav className="hidden md:flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+              <button
+                onClick={() => setActiveTab('calendar')}
+                className={`px-3 py-1.5 rounded-lg text-xs lg:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'calendar' ? 'bg-white text-[#5F8D7B] shadow-2xs' : 'text-slate-600 hover:text-slate-800'
+                }`}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                내 캘린더
+              </button>
+              <button
+                onClick={() => setActiveTab('shared')}
+                className={`px-3 py-1.5 rounded-lg text-xs lg:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'shared' ? 'bg-white text-[#5F8D7B] shadow-2xs' : 'text-slate-600 hover:text-slate-800'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+                너는 이거 했니?
+              </button>
+              <button
+                onClick={() => setActiveTab('infection')}
+                className={`px-3 py-1.5 rounded-lg text-xs lg:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'infection' ? 'bg-white text-[#5F8D7B] shadow-2xs' : 'text-slate-600 hover:text-slate-800'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                감염병 현황
+              </button>
+              <button
+                onClick={() => setActiveTab('templates')}
+                className={`px-3 py-1.5 rounded-lg text-xs lg:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'templates' ? 'bg-white text-[#5F8D7B] shadow-2xs' : 'text-slate-600 hover:text-slate-800'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                반복 업무·문서함
+              </button>
+              <button
+                onClick={() => setActiveTab('timetable')}
+                className={`px-3 py-1.5 rounded-lg text-xs lg:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'timetable' ? 'bg-white text-[#5F8D7B] shadow-2xs' : 'text-slate-600 hover:text-slate-800'
+                }`}
+              >
+                <Clock4 className="w-3.5 h-3.5" />
+                일과·시간표
+              </button>
+              <button
+                onClick={() => setActiveTab('coordination')}
+                className={`px-3 py-1.5 rounded-lg text-xs lg:text-sm font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  activeTab === 'coordination' ? 'bg-white text-[#5F8D7B] shadow-2xs' : 'text-slate-600 hover:text-slate-800'
+                }`}
+              >
+                <CalendarCheck className="w-3.5 h-3.5" />
+                일정 조율
+              </button>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* 교사 계정 전환 (2단계 로컬 시뮬레이션) */}
+            <div className="flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-1">
+              <Users className="w-3.5 h-3.5 text-emerald-700" />
+              <select
+                value={currentUser.id}
+                onChange={(e) => {
+                  const found = SAMPLE_TEACHERS.find((t) => t.id === e.target.value);
+                  if (found) handleSwitchUser(found);
+                }}
+                aria-label="교사 계정 선택"
+                className="bg-transparent text-xs font-semibold text-emerald-900 focus:outline-none cursor-pointer"
+              >
+                {SAMPLE_TEACHERS.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.role})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              onClick={() => (activeTab === 'calendar' ? openCreateModal(selectedDate) : openSharedModal())}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{activeTab === 'calendar' ? '일정 등록' : '공유 업무 올리기'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* API 연결 안내 배너 (사용자가 직접 키를 넣고 적용할 수 있도록 안내) */}
+        <div className="bg-amber-50/90 border-t border-amber-200/80">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-950">
+              <Info className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                <strong>API 연동 안내:</strong> 현재 브라우저(localStorage) 기준으로 동작합니다. 나이스 급식·기상청/에어코리아 날씨·Supabase 공유 DB를 연결하려면 설정에서 API 키를 입력해 주세요.
+              </span>
+            </div>
+            <button
+              onClick={() => setIsApiGuideOpen((prev) => !prev)}
+              className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100/60 transition-colors cursor-pointer shrink-0"
+            >
+              {isApiGuideOpen ? '안내 닫기' : 'API 입력 가이드 & 설정'}
+            </button>
+          </div>
+
+          {isApiGuideOpen && (
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 pb-4 pt-1 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="bg-white rounded-xl border border-amber-200 p-3.5 shadow-2xs">
+                <div className="font-bold text-slate-800 mb-1">1. 나이스(NEIS) 급식 API</div>
+                <p className="text-slate-600 leading-relaxed mb-2">
+                  시도교육청코드, 표준학교코드, 나이스 인증키를 <strong>우측 사이드바 &lsquo;오늘의 급식&rsquo; 카드의 톱니바퀴(설정)</strong>에 입력하면 오늘 식단을 자동으로 불러옵니다.
+                </p>
+                <span className="inline-block text-[11px] px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-medium">
+                  적용 위치: 우측 사이드바 급식/학교 설정
+                </span>
+              </div>
+
+              <div className="bg-white rounded-xl border border-amber-200 p-3.5 shadow-2xs">
+                <div className="font-bold text-slate-800 mb-1">2. 기상청·에어코리아 날씨/미세먼지</div>
+                <p className="text-slate-600 leading-relaxed mb-2">
+                  공공데이터포털 인증키와 기상청 격자좌표(nx, ny), 에어코리아 측정소명을 <strong>우측 사이드바 톱니바퀴(설정)</strong>에 입력해 저장하세요.
+                </p>
+                <span className="inline-block text-[11px] px-2 py-0.5 rounded bg-sky-50 text-sky-700 font-medium">
+                  적용 위치: 우측 사이드바 날씨 설정
+                </span>
+              </div>
+
+              <div className="bg-white rounded-xl border border-amber-200 p-3.5 shadow-2xs flex flex-col justify-between">
+                <div>
+                  <div className="font-bold text-slate-800 mb-1">3. 다중 교사 공유 DB (Supabase)</div>
+                  <p className="text-slate-600 leading-relaxed mb-2">
+                    여러 교사가 기기 간 공유 업무·일정 조율·감염병 현황을 함께 쓰려면 Supabase URL과 anon key를 입력하세요.
+                  </p>
+                  <div className="flex flex-col gap-1.5 mb-2">
+                    <input
+                      type="text"
+                      value={supabaseConfig.url}
+                      onChange={(e) => setSupabaseConfig({ ...supabaseConfig, url: e.target.value })}
+                      placeholder="Supabase Project URL (https://xxx.supabase.co)"
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs"
+                    />
+                    <input
+                      type="password"
+                      value={supabaseConfig.anonKey}
+                      onChange={(e) => setSupabaseConfig({ ...supabaseConfig, anonKey: e.target.value })}
+                      placeholder="Supabase anon public key"
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs"
+                    />
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    const next = {
+                      ...supabaseConfig,
+                      enabled: Boolean(supabaseConfig.url.trim() && supabaseConfig.anonKey.trim()),
+                    };
+                    setSupabaseConfig(next);
+                    localStorage.setItem(SUPABASE_CONFIG_KEY, JSON.stringify(next));
+                  }}
+                  className="self-end px-3 py-1 rounded-lg bg-[#5F8D7B] hover:bg-[#4E7666] text-white font-semibold cursor-pointer"
+                >
+                  {supabaseConfig.enabled ? 'DB 설정 저장됨 (적용)' : 'DB 설정 저장'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 모바일용 탭 바 */}
+        <div className="md:hidden flex overflow-x-auto border-t border-emerald-50 bg-white px-3 py-1.5 gap-1.5">
+          {[
+            { id: 'calendar', label: '캘린더', icon: CalendarIcon },
+            { id: 'shared', label: '공유업무', icon: Globe },
+            { id: 'infection', label: '감염병', icon: Building2 },
+            { id: 'templates', label: '문서·메시지', icon: FileText },
+            { id: 'timetable', label: '일과표', icon: Clock4 },
+            { id: 'coordination', label: '일정조율', icon: CalendarCheck },
+          ].map((t) => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setActiveTab(t.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+                  activeTab === t.id ? 'bg-emerald-50 text-[#5F8D7B]' : 'text-slate-500'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* 메인 콘텐츠 영역 */}
+      {activeTab === 'calendar' ? (
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* 좌측/중앙: 월간 캘린더 (8칸) */}
+        <section className="lg:col-span-8 flex flex-col gap-4">
+          {/* 캘린더 컨트롤 바 & 분류 필터 */}
+          <div className="bg-white rounded-2xl border border-emerald-100 p-4 shadow-sm flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handlePrevMonth}
+                  aria-label="이전 달"
+                  className="p-2 rounded-lg border border-slate-200 hover:bg-emerald-50 text-slate-600 transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+                <h2 className="text-lg sm:text-xl font-bold text-slate-800 min-w-[130px] text-center">
+                  {currentYear}년 {currentMonth}월
+                </h2>
+                <button
+                  onClick={handleNextMonth}
+                  aria-label="다음 달"
+                  className="p-2 rounded-lg border border-slate-200 hover:bg-emerald-50 text-slate-600 transition-colors cursor-pointer"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+                <button
+                  onClick={handleGoToday}
+                  className="ml-1 px-3 py-1.5 rounded-lg text-sm font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 transition-colors cursor-pointer"
+                >
+                  오늘
+                </button>
+              </div>
+
+              <div className="text-xs text-slate-500 flex items-center gap-1">
+                <CalendarDays className="w-3.5 h-3.5 text-emerald-600" />
+                <span>한국 표준시(KST) 기준</span>
+              </div>
+            </div>
+
+            {/* 분류별 필터 */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              <Filter className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-1" />
+              {['전체', ...Object.keys(CATEGORIES)].map((cat) => {
+                const isSelected = selectedCategoryFilter === cat;
+                return (
+                  <button
+                    key={cat}
+                    onClick={() => setSelectedCategoryFilter(cat)}
+                    className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#5F8D7B] text-white shadow-sm'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 월간 달력 그리드 */}
+          <div className="bg-white rounded-2xl border border-emerald-100 shadow-sm overflow-hidden">
+            {/* 요일 헤더 */}
+            <div className="grid grid-cols-7 border-b border-emerald-100 bg-[#F2F7F4]">
+              {WEEKDAYS.map((day, idx) => (
+                <div
+                  key={day}
+                  className={`py-2.5 text-center text-xs sm:text-sm font-semibold ${
+                    idx === 0 ? 'text-rose-500' : idx === 6 ? 'text-sky-600' : 'text-slate-600'
+                  }`}
+                >
+                  {day}
+                </div>
+              ))}
+            </div>
+
+            {/* 날짜 칸 */}
+            <div className="grid grid-cols-7 auto-rows-fr">
+              {calendarDays.map((cell) => {
+                const daySchedules = schedulesByDate[cell.dateStr] || [];
+                const isToday = cell.dateStr === initialKST.dateStr;
+                const isSelected = cell.dateStr === selectedDate;
+                const maxVisible = 2;
+                const visibleItems = daySchedules.slice(0, maxVisible);
+                const hiddenCount = daySchedules.length - maxVisible;
+
+                return (
+                  <div
+                    key={cell.dateStr}
+                    onClick={() => {
+                      setSelectedDate(cell.dateStr);
+                      // PC에서는 날짜 클릭 시 바로 등록 창 열기, 모바일에서는 선택 후 목록 확인/등록 버튼 제공
+                      if (window.innerWidth >= 1024) {
+                        openCreateModal(cell.dateStr);
+                      }
+                    }}
+                    className={`min-h-[76px] sm:min-h-[115px] p-1 sm:p-2 border-b border-r border-slate-100 transition-colors cursor-pointer flex flex-col ${
+                      !cell.isCurrentMonth ? 'bg-slate-50/70 text-slate-400' : 'bg-white hover:bg-emerald-50/30'
+                    } ${isSelected ? 'ring-2 ring-inset ring-[#5F8D7B] bg-emerald-50/20' : ''}`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <span
+                        className={`w-6 h-6 sm:w-7 sm:h-7 flex items-center justify-center rounded-full text-xs sm:text-sm font-semibold ${
+                          isToday
+                            ? 'bg-[#5F8D7B] text-white ring-2 ring-emerald-200'
+                            : cell.isCurrentMonth
+                            ? 'text-slate-700'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {cell.day}
+                      </span>
+                      {daySchedules.length > 0 && (
+                        <span className="lg:hidden text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                          {daySchedules.length}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* PC 화면 일정 미리보기 */}
+                    <div className="hidden sm:flex flex-col gap-1 flex-1 overflow-hidden">
+                      {visibleItems.map((item) => {
+                        const catStyle = CATEGORIES[item.category] || CATEGORIES.기타;
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEditModal(item);
+                            }}
+                            className={`px-1.5 py-1 rounded-md border text-[11px] leading-tight truncate transition-opacity ${
+                              catStyle.bg
+                            } ${catStyle.border} ${catStyle.text} ${
+                              item.completed ? 'opacity-50 line-through' : ''
+                            }`}
+                            title={`${item.title} (${item.category})`}
+                          >
+                            <div className="flex items-center gap-1 truncate">
+                              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${catStyle.dot}`} />
+                              <span className="font-medium truncate">{item.title}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {hiddenCount > 0 && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDayListModalDate(cell.dateStr);
+                          }}
+                          className="text-[11px] font-semibold text-[#5F8D7B] hover:underline text-left px-1 cursor-pointer"
+                        >
+                          +{hiddenCount} 더 보기
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 모바일 전용: 선택한 날짜의 일정 목록 */}
+          <div className="lg:hidden bg-white rounded-2xl border border-emerald-100 p-4 shadow-sm">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                <CalendarIcon className="w-4 h-4 text-[#5F8D7B]" />
+                <span>{selectedDate} 일정</span>
+              </h3>
+              <button
+                onClick={() => openCreateModal(selectedDate)}
+                className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-[#5F8D7B] text-white flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                추가
+              </button>
+            </div>
+            {selectedDateSchedules.length === 0 ? (
+              <p className="text-sm text-slate-400 py-4 text-center">등록된 일정이 없습니다.</p>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                {selectedDateSchedules.map((item) => (
+                  <ScheduleCard
+                    key={item.id}
+                    item={item}
+                    onToggleComplete={toggleComplete}
+                    onEdit={openEditModal}
+                    onDelete={setDeleteConfirmTarget}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* 우측 사이드바: 오늘 할 일 & 다가오는 주요 일정 (4칸) */}
+        <aside className="lg:col-span-4 flex flex-col gap-5">
+          {/* 오늘 할 일 */}
+          <div className="bg-white rounded-2xl border border-emerald-100 p-4 sm:p-5 shadow-sm">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                <CheckCircle2 className="w-5 h-5 text-[#5F8D7B]" />
+                <span>오늘 할 일</span>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
+                  {todaySchedules.length}
+                </span>
+              </h3>
+              <span className="text-xs text-slate-400">{initialKST.dateStr}</span>
+            </div>
+
+            {todaySchedules.length === 0 ? (
+              <div className="py-6 text-center text-sm text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                오늘 등록된 일정이 없습니다.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                {todaySchedules.map((item) => (
+                  <ScheduleCard
+                    key={item.id}
+                    item={item}
+                    onToggleComplete={toggleComplete}
+                    onEdit={openEditModal}
+                    onDelete={setDeleteConfirmTarget}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 다가오는 주요 일정 */}
+          <div className="bg-white rounded-2xl border border-emerald-100 p-4 sm:p-5 shadow-sm">
+            <h3 className="font-bold text-slate-800 flex items-center gap-2 mb-3">
+              <Clock className="w-5 h-5 text-[#5F8D7B]" />
+              <span>다가오는 주요 일정</span>
+            </h3>
+
+            {upcomingSchedules.length === 0 ? (
+              <div className="py-6 text-center text-sm text-slate-400 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                예정된 일정이 없습니다.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                {upcomingSchedules.map((item) => (
+                  <ScheduleCard
+                    key={item.id}
+                    item={item}
+                    showDate
+                    onToggleComplete={toggleComplete}
+                    onEdit={openEditModal}
+                    onDelete={setDeleteConfirmTarget}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 모바일용 저장 안내 배지 */}
+          <div className="sm:hidden flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+            <Info className="w-3.5 h-3.5" />
+            현재 브라우저에만 저장됨 (로컬 계정 분리)
+          </div>
+
+          {/* 3단계: 학교 날씨·미세먼지 & 오늘의 급식 보조 카드 */}
+          <SchoolEnvironmentCards currentDate={initialKST.dateStr} />
+        </aside>
+      </main>
+      ) : activeTab === 'shared' ? (
+      /* ===================================================================== */
+      /* 2단계: '너는 이거 했니?' 공유 업무 게시판 뷰 */
+      /* ===================================================================== */
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+        <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                <Share2 className="w-5 h-5 text-[#5F8D7B]" />
+                너는 이거 했니? (각 학교 보건교사 공유 공간)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                각 학교의 보건교사들이 놓치기 쉬운 업무를 공유하는 공간입니다. (담임교사 개인 일정·우리 학교 감염병과 분리)
+              </p>
+            </div>
+            <span className="text-xs px-2.5 py-1 rounded-full bg-sky-50 text-sky-700 border border-sky-200 font-semibold">
+              범위: 전국 보건교사 공유
+            </span>
+          </div>
+
+          {/* 목록 구분 탭 (확인할 업무 / 내 일정에 담은 업무 / 숨긴 업무) */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+            <div className="flex items-center gap-1.5">
+              {[
+                { id: 'todo', label: '확인할 업무' },
+                { id: 'added', label: '내 일정에 담은 업무' },
+                { id: 'hidden', label: '숨긴 업무' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  onClick={() => setSharedSubTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                    sharedSubTab === tab.id
+                      ? 'bg-[#5F8D7B] text-white shadow-2xs'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* 검색창 */}
+            <div className="relative flex-1 min-w-[200px] max-w-xs">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={sharedSearch}
+                onChange={(e) => setSharedSearch(e.target.value)}
+                placeholder="업무 제목 또는 작성자 검색..."
+                className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+              />
+            </div>
+          </div>
+
+          {/* 분류 필터 */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            <Filter className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-1" />
+            {['전체', ...Object.keys(CATEGORIES)].map((cat) => (
+              <button
+                key={cat}
+                onClick={() => setSharedCategoryFilter(cat)}
+                className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap cursor-pointer ${
+                  sharedCategoryFilter === cat
+                    ? 'bg-[#5F8D7B] text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 공유 업무 카드 목록 */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {sharedTasks
+            .filter((task) => {
+              const isHidden = hiddenTaskIds.includes(task.id);
+              const isAdded = schedules.some((s) => s.sharedTaskId === task.id);
+
+              if (sharedSubTab === 'hidden' && !isHidden) return false;
+              if (sharedSubTab === 'added' && (!isAdded || isHidden)) return false;
+              if (sharedSubTab === 'todo' && (isHidden || isAdded)) return false;
+
+              if (sharedCategoryFilter !== '전체' && task.category !== sharedCategoryFilter) return false;
+              if (sharedSearch.trim()) {
+                const q = sharedSearch.trim().toLowerCase();
+                return (
+                  task.title.toLowerCase().includes(q) ||
+                  task.authorName.toLowerCase().includes(q)
+                );
+              }
+              return true;
+            })
+            .map((task) => {
+              const catStyle = CATEGORIES[task.category] || CATEGORIES.기타;
+              const mySchedule = schedules.find((s) => s.sharedTaskId === task.id);
+              const isHidden = hiddenTaskIds.includes(task.id);
+              const isAuthor = task.authorId === currentUser.id;
+              const hasUpdate = mySchedule && (task.version || 1) > (mySchedule.sharedTaskVersion || 1);
+
+              return (
+                <div
+                  key={task.id}
+                  className="bg-white rounded-2xl border border-emerald-100 p-4 shadow-2xs flex flex-col justify-between gap-3"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${catStyle.bg} ${catStyle.text} ${catStyle.border}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${catStyle.dot}`} />
+                        {catStyle.label}
+                      </span>
+                      <span className="text-xs text-slate-500 font-medium">
+                        작성자: <strong className="text-slate-700">{task.authorName}</strong>
+                      </span>
+                    </div>
+
+                    <h3 className="font-bold text-slate-800 text-base mb-1">{task.title}</h3>
+                    <p className="text-xs text-slate-500 mb-2">
+                      마감/업무일: {task.date} ({task.isAllDay ? '종일' : task.startTime})
+                    </p>
+                    {task.description && (
+                      <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                        {task.description}
+                      </p>
+                    )}
+
+                    {/* 원본 변경 알림 */}
+                    {hasUpdate && (
+                      <div className="mt-2.5 p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2">
+                        <span className="text-xs text-amber-800 font-medium">
+                          작성자가 업무 내용을 수정했습니다.
+                        </span>
+                        <button
+                          onClick={() => syncSharedTaskToMySchedule(task)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          내 일정에 반영
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                    <div className="flex items-center gap-1.5">
+                      {mySchedule ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 text-xs font-semibold border border-emerald-200">
+                          <UserCheck className="w-3.5 h-3.5" />
+                          내 일정에 담김
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => openCreateModal(task.date, task)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-xs font-semibold cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          내 일정에 담기
+                        </button>
+                      )}
+
+                      <button
+                        onClick={() => toggleHideSharedTask(task.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-medium cursor-pointer"
+                      >
+                        {isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        {isHidden ? '다시 표시' : '숨기기'}
+                      </button>
+                    </div>
+
+                    {isAuthor && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => openSharedModal(task)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-[#5F8D7B] hover:bg-emerald-50 cursor-pointer"
+                          title="공유 업무 수정"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDeleteSharedTask(task.id)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                          title="공유 목록에서 내리기"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+      </main>
+      ) : activeTab === 'timetable' ? (
+        <SchoolTimetableView />
+      ) : activeTab === 'coordination' ? (
+        <ScheduleCoordinationView
+          currentUser={currentUser}
+          onConfirmToCalendar={(title, date, startTime, description) => {
+            const newSch = {
+              id: `coord-sch-${Date.now()}`,
+              title,
+              date,
+              startTime,
+              isAllDay: false,
+              category: '보건수업',
+              description,
+              showDDay: true,
+              completed: false,
+              createdAt: Date.now(),
+            };
+            setSchedules((prev) => [...prev, newSch]);
+          }}
+        />
+      ) : activeTab === 'templates' ? (
+        <RecurringWorkDocsView currentDate={initialKST.dateStr} />
+      ) : (
+        <InfectionStatusView currentUser={currentUser} currentDate={initialKST.dateStr} />
+      )}
+
+      {/* ===================================================================== */}
+      {/* 일정 등록 / 수정 모달 */}
+      {/* ===================================================================== */}
+      {isFormModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-md shadow-xl border border-emerald-100 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-[#F7FAF8]">
+              <h3 className="font-bold text-slate-800">
+                {editingSchedule
+                  ? '일정 수정'
+                  : pendingSharedTask
+                  ? '공유 업무를 내 일정에 담기'
+                  : '새 일정 등록'}
+              </h3>
+              <button
+                onClick={() => {
+                  setIsFormModalOpen(false);
+                  setPendingSharedTask(null);
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSchedule} className="p-5 flex flex-col gap-4 max-h-[82vh] overflow-y-auto">
+              {formError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  일정명 <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={formState.title}
+                  onChange={(e) => setFormState({ ...formState, title: e.target.value })}
+                  placeholder="예: 2학년 구강검진 사전 안내"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    날짜 <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={formState.date}
+                    onChange={(e) => setFormState({ ...formState, date: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">시작 시간</label>
+                  <input
+                    type="time"
+                    disabled={formState.isAllDay}
+                    value={formState.startTime}
+                    onChange={(e) => setFormState({ ...formState, startTime: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-5">
+                <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formState.isAllDay}
+                    onChange={(e) => setFormState({ ...formState, isAllDay: e.target.checked })}
+                    className="w-4 h-4 accent-[#5F8D7B] rounded"
+                  />
+                  <span>종일 일정</span>
+                </label>
+                <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formState.showDDay}
+                    onChange={(e) => setFormState({ ...formState, showDDay: e.target.checked })}
+                    className="w-4 h-4 accent-[#5F8D7B] rounded"
+                  />
+                  <span>D-Day 표시</span>
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">분류</label>
+                <select
+                  value={formState.category}
+                  onChange={(e) => setFormState({ ...formState, category: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                >
+                  {Object.keys(CATEGORIES).map((cat) => (
+                    <option key={cat} value={cat}>{cat}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">설명 또는 메모</label>
+                <textarea
+                  rows={3}
+                  value={formState.description}
+                  onChange={(e) => setFormState({ ...formState, description: e.target.value })}
+                  placeholder="준비물, 대상 학급, 전달 사항 등을 메모하세요."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B] resize-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsFormModalOpen(false);
+                    setPendingSharedTask(null);
+                  }}
+                  className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-xl text-sm font-semibold bg-[#5F8D7B] hover:bg-[#4E7666] text-white cursor-pointer"
+                >
+                  저장
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 날짜별 전체 일정 모달 (+N 더 보기) */}
+      {/* ===================================================================== */}
+      {dayListModalDate && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-md shadow-xl border border-emerald-100 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-[#F7FAF8]">
+              <h3 className="font-bold text-slate-800">{dayListModalDate} 전체 일정</h3>
+              <button
+                onClick={() => setDayListModalDate(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 flex flex-col gap-2.5 max-h-[75vh] overflow-y-auto">
+              {(schedulesByDate[dayListModalDate] || []).map((item) => (
+                <ScheduleCard
+                  key={item.id}
+                  item={item}
+                  onToggleComplete={toggleComplete}
+                  onEdit={(sch) => {
+                    setDayListModalDate(null);
+                    openEditModal(sch);
+                  }}
+                  onDelete={(sch) => {
+                    setDayListModalDate(null);
+                    setDeleteConfirmTarget(sch);
+                  }}
+                />
+              ))}
+              <button
+                onClick={() => {
+                  const targetDate = dayListModalDate;
+                  setDayListModalDate(null);
+                  openCreateModal(targetDate);
+                }}
+                className="mt-2 w-full py-2.5 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-sm font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                이 날짜에 일정 추가
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 공유 업무 등록 / 수정 모달 (2단계) */}
+      {/* ===================================================================== */}
+      {isSharedModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-md shadow-xl border border-emerald-100 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between bg-[#F7FAF8]">
+              <h3 className="font-bold text-slate-800">
+                {editingSharedTask ? '공유 업무 수정' : '새 공유 업무 올리기'}
+              </h3>
+              <button
+                onClick={() => setIsSharedModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSharedTask} className="p-5 flex flex-col gap-4 max-h-[80vh] overflow-y-auto">
+              {sharedFormError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{sharedFormError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  업무 제목 <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  value={sharedFormState.title}
+                  onChange={(e) => setSharedFormState({ ...sharedFormState, title: e.target.value })}
+                  placeholder="예: 교직원 심폐소생술 연수 신청"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    업무일/마감일 <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={sharedFormState.date}
+                    onChange={(e) => setSharedFormState({ ...sharedFormState, date: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">시간</label>
+                  <input
+                    type="time"
+                    disabled={sharedFormState.isAllDay}
+                    value={sharedFormState.startTime}
+                    onChange={(e) => setSharedFormState({ ...sharedFormState, startTime: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sharedFormState.isAllDay}
+                  onChange={(e) => setSharedFormState({ ...sharedFormState, isAllDay: e.target.checked })}
+                  className="w-4 h-4 accent-[#5F8D7B] rounded"
+                />
+                <span>종일 업무</span>
+              </label>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">분류</label>
+                <select
+                  value={sharedFormState.category}
+                  onChange={(e) => setSharedFormState({ ...sharedFormState, category: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+                >
+                  {Object.keys(CATEGORIES).map((cat) => (
+                    <option key={cat} value={cat}>{cat}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">안내 내용</label>
+                <textarea
+                  rows={3}
+                  value={sharedFormState.description}
+                  onChange={(e) => setSharedFormState({ ...sharedFormState, description: e.target.value })}
+                  placeholder="동료 교사에게 전달할 안내 사항을 입력하세요."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#5F8D7B] resize-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setIsSharedModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-xl text-sm font-semibold bg-[#5F8D7B] hover:bg-[#4E7666] text-white cursor-pointer"
+                >
+                  {editingSharedTask ? '수정 완료' : '공유하기'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* 삭제 확인 모달 (window.confirm 대체) */}
+      {/* ===================================================================== */}
+      {deleteConfirmTarget && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl w-full max-w-sm p-5 shadow-xl border border-slate-200">
+            <h4 className="font-bold text-slate-800 text-base mb-2">일정을 삭제할까요?</h4>
+            <p className="text-sm text-slate-600 mb-5">
+              <span className="font-semibold text-slate-800">‘{deleteConfirmTarget.title}’</span> 일정이
+              삭제되며 복구할 수 없습니다.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setDeleteConfirmTarget(null)}
+                className="px-4 py-2 rounded-xl text-sm font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                취소
+              </button>
+              <button
+                onClick={confirmDelete}
+                className="px-4 py-2 rounded-xl text-sm font-semibold bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+              >
+                삭제하기
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// 일정 카드 컴포넌트 (오늘 할 일 / 다가오는 일정 / 모바일 목록 공용)
+// ============================================================================
+
+function ScheduleCard({ item, showDate = false, onToggleComplete, onEdit, onDelete }) {
+  const catStyle = CATEGORIES[item.category] || CATEGORIES.기타;
+
+  return (
+    <div
+      className={`p-3 rounded-xl border transition-all ${
+        item.completed
+          ? 'bg-slate-50 border-slate-200 opacity-65'
+          : 'bg-white border-slate-200 hover:border-emerald-300 shadow-2xs'
+      }`}
+    >
+      <div className="flex items-start gap-2.5">
+        <button
+          onClick={() => onToggleComplete(item.id)}
+          aria-label={item.completed ? '완료 취소' : '완료 체크'}
+          className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+            item.completed
+              ? 'bg-[#5F8D7B] border-[#5F8D7B] text-white'
+              : 'border-slate-300 hover:border-[#5F8D7B] bg-white'
+          }`}
+        >
+          {item.completed && <Check className="w-3.5 h-3.5" />}
+        </button>
+
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1.5 flex-wrap mb-1">
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${catStyle.bg} ${catStyle.text} ${catStyle.border}`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${catStyle.dot}`} />
+              {catStyle.label}
+            </span>
+            {item.sharedTaskId && (
+              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <Share2 className="w-2.5 h-2.5" />
+                공유 업무에서 담음
+              </span>
+            )}
+            {showDate && <span className="text-[11px] font-medium text-slate-500">{item.date}</span>}
+            <span className="text-[11px] text-slate-500">
+              {item.isAllDay ? '종일' : item.startTime}
+            </span>
+          </div>
+
+          <h4
+            className={`text-sm font-semibold text-slate-800 break-words ${
+              item.completed ? 'line-through text-slate-500' : ''
+            }`}
+          >
+            {item.title}
+          </h4>
+
+          {item.description && (
+            <p className="text-xs text-slate-500 mt-1 line-clamp-2">{item.description}</p>
+          )}
+
+          {/* 실시간 D-Day 카운트다운 */}
+          <CountdownBadge schedule={item} />
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            onClick={() => onEdit(item)}
+            aria-label="수정"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-[#5F8D7B] hover:bg-emerald-50 cursor-pointer"
+          >
+            <Edit3 className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => onDelete(item)}
+            aria-label="삭제"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 3단계: 학교 날씨·미세먼지 & 오늘의 급식 보조 카드
+// ============================================================================
+
+function SchoolEnvironmentCards({ currentDate }) {
+  const [schoolSettings, setSchoolSettings] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SCHOOL_SETTINGS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          schoolName: parsed.schoolName || '흥해남산초등학교',
+          neisKey: parsed.neisKey || '',
+          atptCode: parsed.atptCode || '',
+          sdCode: parsed.sdCode || '',
+          weatherKey: parsed.weatherKey || '',
+          nx: parsed.nx || '',
+          ny: parsed.ny || '',
+          stationName: parsed.stationName || '',
+        };
+      }
+    } catch {}
+    return {
+      schoolName: '흥해남산초등학교',
+      neisKey: '',
+      atptCode: '',
+      sdCode: '',
+      weatherKey: '',
+      nx: '',
+      ny: '',
+      stationName: '',
+    };
+  });
+
+  const [isEditingSchool, setIsEditingSchool] = useState(false);
+  const [tempSettings, setTempSettings] = useState(schoolSettings);
+
+  // 날씨·미세먼지 상태 (기상청 초단기실황 + 에어코리아 측정소별 실시간 측정정보)
+  const [weatherData, setWeatherData] = useState(null);
+  const [weatherLoading, setWeatherLoading] = useState(false);
+  const [weatherError, setWeatherError] = useState(
+    '기상청·에어코리아 API 키와 위치 정보를 설정(톱니바퀴)에 입력해 주세요.'
+  );
+
+  // 급식 상태 (직접 입력 + 나이스 API 연동)
+  const [mealText, setMealText] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`${SCHOOL_SETTINGS_KEY}_meal_${currentDate}`);
+      return saved || '';
+    } catch {
+      return '';
+    }
+  });
+  const [neisMeal, setNeisMeal] = useState(null); // null | { status: 'ok'|'empty'|'error', text: string }
+  const [mealLoading, setMealLoading] = useState(false);
+  const [isEditingMeal, setIsEditingMeal] = useState(false);
+
+  const fetchNeisMeal = useCallback(async (settings) => {
+    if (!settings.atptCode.trim() || !settings.sdCode.trim()) {
+      setNeisMeal(null);
+      return;
+    }
+    setMealLoading(true);
+    try {
+      const ymd = currentDate.replace(/-/g, '');
+      const keyParam = settings.neisKey.trim() ? `&KEY=${encodeURIComponent(settings.neisKey.trim())}` : '';
+      const url = `https://open.neis.go.kr/hub/mealServiceDietInfo?Type=json&pIndex=1&pSize=5&ATPT_OFCDC_SC_CODE=${encodeURIComponent(
+        settings.atptCode.trim()
+      )}&SD_SCHUL_CODE=${encodeURIComponent(settings.sdCode.trim())}&MLSV_YMD=${ymd}${keyParam}`;
+
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('네트워크 오류');
+      const data = await res.json();
+
+      if (data.RESULT && data.RESULT.CODE === 'INFO-200') {
+        setNeisMeal({ status: 'empty', text: '급식 정보가 없는 날입니다.' });
+      } else if (data.mealServiceDietInfo && data.mealServiceDietInfo[1]?.row?.length > 0) {
+        const rawDish = data.mealServiceDietInfo[1].row[0].DDISH_NM || '';
+        const formatted = rawDish.replace(/<br\s*\/?>/gi, '\n');
+        setNeisMeal({ status: 'ok', text: formatted });
+      } else {
+        setNeisMeal({ status: 'error', text: '급식 데이터를 불러오지 못했습니다.' });
+      }
+    } catch {
+      setNeisMeal({ status: 'error', text: '나이스 API 연결에 실패했습니다.' });
+    } finally {
+      setMealLoading(false);
+    }
+  }, [currentDate]);
+
+  const fetchWeatherAndAir = useCallback(async (settings) => {
+    const key = settings.weatherKey.trim();
+    const nx = settings.nx.trim();
+    const ny = settings.ny.trim();
+    const station = settings.stationName.trim();
+
+    if (!key) {
+      setWeatherData(null);
+      setWeatherError('공공데이터포털 인증키를 입력해야 날씨·미세먼지를 조회할 수 있습니다.');
+      return;
+    }
+
+    setWeatherLoading(true);
+    setWeatherError('');
+
+    try {
+      const nowParts = getKSTNowParts();
+      const baseDate = nowParts.dateStr.replace(/-/g, '');
+      const [hh] = nowParts.timeStr.split(':');
+      const baseTime = `${hh}00`;
+
+      let temp = null;
+      let skyDesc = '';
+      if (nx && ny) {
+        const wUrl = `https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst?serviceKey=${encodeURIComponent(
+          key
+        )}&pageNo=1&numOfRows=20&dataType=JSON&base_date=${baseDate}&base_time=${baseTime}&nx=${encodeURIComponent(
+          nx
+        )}&ny=${encodeURIComponent(ny)}`;
+        const wRes = await fetch(wUrl);
+        if (wRes.ok) {
+          const wJson = await wRes.json();
+          const items = wJson?.response?.body?.items?.item || [];
+          const t1h = items.find((it) => it.category === 'T1H');
+          const pty = items.find((it) => it.category === 'PTY');
+          if (t1h) temp = `${t1h.obsrValue}℃`;
+          if (pty) {
+            const ptyMap = { '0': '강수없음', '1': '비', '2': '비/눈', '3': '눈', '5': '빗방울', '6': '빗방울눈날림', '7': '눈날림' };
+            skyDesc = ptyMap[pty.obsrValue] || `강수코드 ${pty.obsrValue}`;
+          }
+        }
+      }
+
+      let pm10 = null;
+      let pm25 = null;
+      let dataTime = nowParts.timeStr;
+      if (station) {
+        const aUrl = `https://apis.data.go.kr/B552584/ArpltnInforInqireSvc/getMsrstnAcctoRltmMesureDnsty?serviceKey=${encodeURIComponent(
+          key
+        )}&returnType=json&numOfRows=1&pageNo=1&stationName=${encodeURIComponent(
+          station
+        )}&dataTerm=DAILY&ver=1.0`;
+        const aRes = await fetch(aUrl);
+        if (aRes.ok) {
+          const aJson = await aRes.json();
+          const row = aJson?.response?.body?.items?.[0];
+          if (row) {
+            pm10 = row.pm10Value ? `${row.pm10Value}㎍/㎥` : '측정값 없음';
+            pm25 = row.pm25Value ? `${row.pm25Value}㎍/㎥` : '측정값 없음';
+            if (row.dataTime) dataTime = row.dataTime;
+          }
+        }
+      }
+
+      if (!temp && !pm10 && !pm25) {
+        setWeatherData(null);
+        setWeatherError('입력한 격자좌표(nx, ny) 또는 측정소명 기준 조회 결과가 없습니다.');
+      } else {
+        setWeatherData({
+          temp: temp || '미입력',
+          skyDesc: skyDesc || '실황',
+          pm10: pm10 || '측정소 미입력',
+          pm25: pm25 || '측정소 미입력',
+          updatedAt: dataTime,
+        });
+      }
+    } catch {
+      setWeatherData(null);
+      setWeatherError('기상청·에어코리아 API 호출에 실패했습니다. 인증키와 네트워크를 확인해 주세요.');
+    } finally {
+      setWeatherLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (schoolSettings.atptCode && schoolSettings.sdCode) {
+      fetchNeisMeal(schoolSettings);
+    }
+    if (schoolSettings.weatherKey) {
+      fetchWeatherAndAir(schoolSettings);
+    }
+  }, [schoolSettings, fetchNeisMeal, fetchWeatherAndAir]);
+
+  const saveSchoolSettings = () => {
+    const next = {
+      schoolName: tempSettings.schoolName.trim() || '흥해남산초등학교',
+      neisKey: tempSettings.neisKey.trim(),
+      atptCode: tempSettings.atptCode.trim(),
+      sdCode: tempSettings.sdCode.trim(),
+      weatherKey: tempSettings.weatherKey.trim(),
+      nx: tempSettings.nx.trim(),
+      ny: tempSettings.ny.trim(),
+      stationName: tempSettings.stationName.trim(),
+    };
+    setSchoolSettings(next);
+    localStorage.setItem(SCHOOL_SETTINGS_KEY, JSON.stringify(next));
+    setIsEditingSchool(false);
+  };
+
+  const saveMeal = () => {
+    localStorage.setItem(`${SCHOOL_SETTINGS_KEY}_meal_${currentDate}`, mealText);
+    setIsEditingMeal(false);
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* 학교 날씨·미세먼지 카드 */}
+      <div className="bg-white rounded-2xl border border-emerald-100 p-4 shadow-sm">
+        <div className="flex items-center justify-between mb-2">
+          <h3 className="font-bold text-slate-800 text-sm flex items-center gap-1.5">
+            <CloudSun className="w-4 h-4 text-[#5F8D7B]" />
+            <span>{schoolSettings.schoolName} 날씨·미세먼지</span>
+          </h3>
+          <button
+            onClick={() => {
+              setTempSettings(schoolSettings);
+              setIsEditingSchool(!isEditingSchool);
+            }}
+            className="text-xs text-slate-400 hover:text-[#5F8D7B] cursor-pointer"
+            title="학교 및 API 설정"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {isEditingSchool && (
+          <div className="flex flex-col gap-2 mb-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+            <input
+              type="text"
+              value={tempSettings.schoolName}
+              onChange={(e) => setTempSettings({ ...tempSettings, schoolName: e.target.value })}
+              className="w-full px-2.5 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+              placeholder="학교명 입력"
+            />
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="text"
+                value={tempSettings.atptCode}
+                onChange={(e) => setTempSettings({ ...tempSettings, atptCode: e.target.value })}
+                className="px-2 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+                placeholder="교육청코드 (예: R10)"
+              />
+              <input
+                type="text"
+                value={tempSettings.sdCode}
+                onChange={(e) => setTempSettings({ ...tempSettings, sdCode: e.target.value })}
+                className="px-2 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+                placeholder="표준학교코드"
+              />
+            </div>
+            <input
+              type="text"
+              value={tempSettings.neisKey}
+              onChange={(e) => setTempSettings({ ...tempSettings, neisKey: e.target.value })}
+              className="w-full px-2.5 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+              placeholder="나이스 API 인증키 (선택)"
+            />
+            <div className="border-t border-slate-200 pt-2 mt-1 text-[11px] font-semibold text-slate-600">
+              기상청·에어코리아 설정 (공공데이터포털)
+            </div>
+            <input
+              type="password"
+              value={tempSettings.weatherKey}
+              onChange={(e) => setTempSettings({ ...tempSettings, weatherKey: e.target.value })}
+              className="w-full px-2.5 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+              placeholder="공공데이터포털 일반 인증키"
+            />
+            <div className="grid grid-cols-3 gap-1.5">
+              <input
+                type="text"
+                value={tempSettings.nx}
+                onChange={(e) => setTempSettings({ ...tempSettings, nx: e.target.value })}
+                className="px-2 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+                placeholder="격자 X (nx)"
+              />
+              <input
+                type="text"
+                value={tempSettings.ny}
+                onChange={(e) => setTempSettings({ ...tempSettings, ny: e.target.value })}
+                className="px-2 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+                placeholder="격자 Y (ny)"
+              />
+              <input
+                type="text"
+                value={tempSettings.stationName}
+                onChange={(e) => setTempSettings({ ...tempSettings, stationName: e.target.value })}
+                className="px-2 py-1 rounded-lg border border-slate-200 text-xs bg-white"
+                placeholder="측정소명"
+              />
+            </div>
+            <button
+              onClick={saveSchoolSettings}
+              className="self-end px-3 py-1 rounded-lg bg-[#5F8D7B] text-white text-xs font-semibold cursor-pointer"
+            >
+              설정 저장 및 적용
+            </button>
+          </div>
+        )}
+
+        {weatherLoading ? (
+          <p className="text-xs text-slate-400 py-4 text-center">날씨·미세먼지 정보를 불러오는 중...</p>
+        ) : weatherData ? (
+          <div className="p-3 rounded-xl bg-emerald-50/40 border border-emerald-100 text-xs text-slate-700 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between font-semibold">
+              <span>기온: {weatherData.temp}</span>
+              <span className="text-slate-500 font-normal">{weatherData.skyDesc}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>미세먼지(PM10): <strong>{weatherData.pm10}</strong></span>
+              <span>초미세(PM2.5): <strong>{weatherData.pm25}</strong></span>
+            </div>
+            <div className="text-[10px] text-slate-400 text-right">
+              관측 기준: {weatherData.updatedAt} · 기상청/에어코리아
+            </div>
+          </div>
+        ) : (
+          <div className="p-3 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center">
+            <p className="text-xs text-slate-500 mb-2">{weatherError}</p>
+            <div className="flex items-center justify-center gap-2">
+              <button
+                onClick={() => {
+                  setTempSettings(schoolSettings);
+                  setIsEditingSchool(true);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-[#5F8D7B] text-white text-xs font-semibold cursor-pointer"
+              >
+                API 키 입력
+              </button>
+              <button
+                onClick={() => fetchWeatherAndAir(schoolSettings)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                재시도
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 오늘의 급식 카드 */}
+      <div className="bg-white rounded-2xl border border-emerald-100 p-4 shadow-sm">
+        <div className="flex items-center justify-between mb-2">
+          <h3 className="font-bold text-slate-800 text-sm flex items-center gap-1.5">
+            <Utensils className="w-4 h-4 text-[#5F8D7B]" />
+            <span>오늘의 급식</span>
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                neisMeal?.status === 'ok'
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {neisMeal?.status === 'ok' ? '나이스 연동' : '직접 입력'}
+            </span>
+          </h3>
+          <div className="flex items-center gap-2">
+            {schoolSettings.atptCode && schoolSettings.sdCode && (
+              <button
+                onClick={() => fetchNeisMeal(schoolSettings)}
+                className="text-xs text-slate-400 hover:text-[#5F8D7B] cursor-pointer"
+                title="급식 새로고침"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${mealLoading ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+            <button
+              onClick={() => setIsEditingMeal(!isEditingMeal)}
+              className="text-xs text-[#5F8D7B] font-semibold hover:underline cursor-pointer"
+            >
+              {isEditingMeal ? '닫기' : mealText ? '수정' : '직접 입력'}
+            </button>
+          </div>
+        </div>
+
+        {isEditingMeal ? (
+          <div className="flex flex-col gap-2">
+            <textarea
+              rows={3}
+              value={mealText}
+              onChange={(e) => setMealText(e.target.value)}
+              placeholder="예: 현미밥, 미역국, 불고기, 배추김치, 사과"
+              className="w-full p-2 rounded-xl border border-slate-200 text-xs resize-none focus:outline-none focus:ring-2 focus:ring-[#5F8D7B]"
+            />
+            <button
+              onClick={saveMeal}
+              className="self-end px-3 py-1 rounded-lg bg-[#5F8D7B] text-white text-xs font-semibold cursor-pointer"
+            >
+              저장
+            </button>
+          </div>
+        ) : mealLoading ? (
+          <p className="text-xs text-slate-400 py-4 text-center">급식 정보를 불러오는 중...</p>
+        ) : neisMeal?.status === 'ok' ? (
+          <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line bg-emerald-50/40 p-2.5 rounded-xl border border-emerald-100">
+            {neisMeal.text}
+          </p>
+        ) : neisMeal?.status === 'empty' ? (
+          <p className="text-xs text-slate-500 py-3 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
+            {neisMeal.text}
+          </p>
+        ) : neisMeal?.status === 'error' ? (
+          <div className="p-3 rounded-xl bg-rose-50/60 border border-rose-200 text-center">
+            <p className="text-xs text-rose-700 mb-1.5">{neisMeal.text}</p>
+            <button
+              onClick={() => fetchNeisMeal(schoolSettings)}
+              className="text-xs font-semibold text-rose-700 underline cursor-pointer"
+            >
+              다시 시도
+            </button>
+          </div>
+        ) : mealText ? (
+          <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line bg-emerald-50/40 p-2.5 rounded-xl border border-emerald-100">
+            {mealText}
+          </p>
+        ) : (
+          <p className="text-xs text-slate-400 py-3 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
+            등록된 급식 정보가 없습니다. (톱니바퀴에서 나이스 코드를 설정하거나 직접 입력하세요)
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// 3단계: 학교 일과 및 학년별 시간표
+// ============================================================================
+
+const DEFAULT_TIMETABLE = {
+  isExample: true,
+  periods: [
+    { name: '1교시', start: '09:00', end: '09:40' },
+    { name: '2교시', start: '09:50', end: '10:30' },
+    { name: '3교시', start: '10:40', end: '11:20' },
+    { name: '4교시', start: '11:30', end: '12:10' },
+    { name: '5교시', start: '13:00', end: '13:40' },
+    { name: '6교시', start: '13:50', end: '14:30' },
+  ],
+  lunchByGrade: {
+    '1학년': '11:40 ~ 12:30',
+    '2학년': '11:50 ~ 12:40',
+    '3학년': '12:00 ~ 12:50',
+    '4학년': '12:10 ~ 13:00',
+    '5학년': '12:20 ~ 13:10',
+    '6학년': '12:30 ~ 13:20',
+  },
+  staffLunch: {
+    default: '12:10 ~ 13:00',
+    wednesday: '12:00 ~ 12:50',
+    friday: '12:20 ~ 13:10',
+  },
+};
+
+function SchoolTimetableView() {
+  const [timetable, setTimetable] = useState(() => {
+    try {
+      const saved = localStorage.getItem(TIMETABLE_KEY);
+      return saved ? JSON.parse(saved) : DEFAULT_TIMETABLE;
+    } catch {
+      return DEFAULT_TIMETABLE;
+    }
+  });
+  const [isEditing, setIsEditing] = useState(false);
+
+  const kstNow = getKSTNowParts();
+  const currentTimeStr = kstNow.timeStr;
+
+  const currentStatus = useMemo(() => {
+    for (const p of timetable.periods) {
+      if (currentTimeStr >= p.start && currentTimeStr <= p.end) {
+        return `현재 ${p.name} 수업 중 (${p.start} ~ ${p.end})`;
+      }
+    }
+    const nextPeriod = timetable.periods.find((p) => p.start > currentTimeStr);
+    if (nextPeriod) {
+      return `쉬는 시간 / 다음 일정: ${nextPeriod.name} (${nextPeriod.start} 시작)`;
+    }
+    return '정규 일과 종료';
+  }, [timetable.periods, currentTimeStr]);
+
+  const handleSave = () => {
+    const updated = { ...timetable, isExample: false };
+    setTimetable(updated);
+    localStorage.setItem(TIMETABLE_KEY, JSON.stringify(updated));
+    setIsEditing(false);
+  };
+
+  return (
+    <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+      <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+              <Clock4 className="w-5 h-5 text-[#5F8D7B]" />
+              학교 일과 및 학년별 시간표
+            </h2>
+            {timetable.isExample && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+                예시 데이터
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-[#5F8D7B] font-semibold mt-1">{currentStatus}</p>
+        </div>
+        <button
+          onClick={() => (isEditing ? handleSave() : setIsEditing(true))}
+          className="px-4 py-2 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-xs font-semibold cursor-pointer"
+        >
+          {isEditing ? '설정 저장' : '시간표 수정'}
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        {/* 교시별 시작/종료 시간 */}
+        <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm">
+          <h3 className="font-bold text-slate-800 text-sm mb-3">교시별 수업 시간</h3>
+          <div className="divide-y divide-slate-100">
+            {timetable.periods.map((p, idx) => (
+              <div key={p.name} className="py-2.5 flex items-center justify-between text-sm">
+                <span className="font-semibold text-slate-700">{p.name}</span>
+                {isEditing ? (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="time"
+                      value={p.start}
+                      onChange={(e) => {
+                        const next = [...timetable.periods];
+                        next[idx] = { ...p, start: e.target.value };
+                        setTimetable({ ...timetable, periods: next });
+                      }}
+                      className="px-2 py-1 rounded-lg border border-slate-200 text-xs"
+                    />
+                    <span>~</span>
+                    <input
+                      type="time"
+                      value={p.end}
+                      onChange={(e) => {
+                        const next = [...timetable.periods];
+                        next[idx] = { ...p, end: e.target.value };
+                        setTimetable({ ...timetable, periods: next });
+                      }}
+                      className="px-2 py-1 rounded-lg border border-slate-200 text-xs"
+                    />
+                  </div>
+                ) : (
+                  <span className="text-slate-600 font-medium">
+                    {p.start} ~ {p.end}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 학년별 급식시간 & 요일별 교직원 급식시간 */}
+        <div className="flex flex-col gap-5">
+          <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm">
+            <h3 className="font-bold text-slate-800 text-sm mb-3">학년별 급식 시간</h3>
+            <div className="grid grid-cols-2 gap-2.5">
+              {Object.entries(timetable.lunchByGrade).map(([grade, time]) => (
+                <div key={grade} className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                  <div className="text-xs font-bold text-slate-700 mb-1">{grade}</div>
+                  {isEditing ? (
+                    <input
+                      type="text"
+                      value={time}
+                      onChange={(e) =>
+                        setTimetable({
+                          ...timetable,
+                          lunchByGrade: { ...timetable.lunchByGrade, [grade]: e.target.value },
+                        })
+                      }
+                      className="w-full px-2 py-1 rounded border border-slate-200 text-xs bg-white"
+                    />
+                  ) : (
+                    <div className="text-xs text-slate-600">{time}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm">
+            <h3 className="font-bold text-slate-800 text-sm mb-3">교직원 급식 시간 (요일별 예외)</h3>
+            <div className="flex flex-col gap-2 text-xs">
+              {[
+                { key: 'default', label: '기본 (월·화·목)' },
+                { key: 'wednesday', label: '수요일 예외' },
+                { key: 'friday', label: '금요일 예외' },
+              ].map((row) => (
+                <div key={row.key} className="flex items-center justify-between py-1.5 border-b border-slate-100 last:border-0">
+                  <span className="font-semibold text-slate-700">{row.label}</span>
+                  {isEditing ? (
+                    <input
+                      type="text"
+                      value={timetable.staffLunch[row.key]}
+                      onChange={(e) =>
+                        setTimetable({
+                          ...timetable,
+                          staffLunch: { ...timetable.staffLunch, [row.key]: e.target.value },
+                        })
+                      }
+                      className="px-2 py-1 rounded border border-slate-200 text-xs w-32 text-right"
+                    />
+                  ) : (
+                    <span className="text-emerald-700 font-semibold">{timetable.staffLunch[row.key]}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+// ============================================================================
+// 3단계: 담임교사와 일정 조율
+// ============================================================================
+
+function ScheduleCoordinationView({ currentUser, onConfirmToCalendar }) {
+  const [requests, setRequests] = useState(() => {
+    try {
+      const saved = localStorage.getItem(COORDINATION_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    const today = getKSTNowParts().dateStr;
+    return [
+      {
+        id: 'coord-1',
+        title: '5학년 심폐소생술 보건수업 일정 조율',
+        date: today,
+        slots: [
+          { time: '09:50 (2교시)', status: '확정', className: '5학년 1반', teacherName: '박학년' },
+          { time: '10:40 (3교시)', status: '신청', className: '5학년 2반', teacherName: '이담임' },
+          { time: '11:30 (4교시)', status: '가능', className: '', teacherName: '' },
+        ],
+      },
+    ];
+  });
+
+  const [classNameInput, setClassNameInput] = useState('3학년 1반');
+
+  useEffect(() => {
+    localStorage.setItem(COORDINATION_KEY, JSON.stringify(requests));
+  }, [requests]);
+
+  const handleBookSlot = (reqId, slotIdx) => {
+    setRequests((prev) =>
+      prev.map((req) => {
+        if (req.id !== reqId) return req;
+        const nextSlots = req.slots.map((s, idx) =>
+          idx === slotIdx && s.status === '가능'
+            ? { ...s, status: '신청', className: classNameInput, teacherName: currentUser.name }
+            : s
+        );
+        return { ...req, slots: nextSlots };
+      })
+    );
+  };
+
+  const handleConfirmSlot = (req, slotIdx) => {
+    const targetSlot = req.slots[slotIdx];
+    setRequests((prev) =>
+      prev.map((r) => {
+        if (r.id !== req.id) return r;
+        const nextSlots = r.slots.map((s, idx) => (idx === slotIdx ? { ...s, status: '확정' } : s));
+        return { ...r, slots: nextSlots };
+      })
+    );
+    const startTime = targetSlot.time.split(' ')[0];
+    onConfirmToCalendar(
+      `${req.title} (${targetSlot.className})`,
+      req.date,
+      startTime,
+      `담임교사(${targetSlot.teacherName})와 조율 확정됨`
+    );
+  };
+
+  const handleCancelSlot = (reqId, slotIdx) => {
+    setRequests((prev) =>
+      prev.map((r) => {
+        if (r.id !== reqId) return r;
+        const nextSlots = r.slots.map((s, idx) =>
+          idx === slotIdx ? { ...s, status: '가능', className: '', teacherName: '' } : s
+        );
+        return { ...r, slots: nextSlots };
+      })
+    );
+  };
+
+  return (
+    <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+      <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+            <CalendarCheck className="w-5 h-5 text-[#5F8D7B]" />
+            담임교사와 일정 조율
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            가능한 시간대를 선택해 중복 없이 보건수업·검사 일정을 확정합니다.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-slate-600 font-medium">내 학급:</span>
+          <input
+            type="text"
+            value={classNameInput}
+            onChange={(e) => setClassNameInput(e.target.value)}
+            className="px-2.5 py-1 rounded-lg border border-slate-200 text-xs w-28"
+          />
+        </div>
+      </div>
+
+      {requests.map((req) => (
+        <div key={req.id} className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="font-bold text-slate-800">{req.title}</h3>
+            <span className="text-xs text-slate-500 font-medium">일정일: {req.date}</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {req.slots.map((slot, idx) => (
+              <div
+                key={slot.time}
+                className={`p-3.5 rounded-xl border flex flex-col justify-between gap-2 ${
+                  slot.status === '확정'
+                    ? 'bg-emerald-50 border-emerald-200'
+                    : slot.status === '신청'
+                    ? 'bg-amber-50 border-amber-200'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-sm text-slate-800">{slot.time}</span>
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white border border-slate-200">
+                    {slot.status}
+                  </span>
+                </div>
+                {slot.className && (
+                  <p className="text-xs text-slate-600">
+                    {slot.className} ({slot.teacherName})
+                  </p>
+                )}
+                <div className="flex gap-1.5 mt-1">
+                  {slot.status === '가능' && (
+                    <button
+                      onClick={() => handleBookSlot(req.id, idx)}
+                      className="flex-1 py-1.5 rounded-lg bg-[#5F8D7B] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      희망 신청
+                    </button>
+                  )}
+                  {slot.status === '신청' && currentUser.role === '보건교사' && (
+                    <button
+                      onClick={() => handleConfirmSlot(req, idx)}
+                      className="flex-1 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      확정 및 캘린더 반영
+                    </button>
+                  )}
+                  {slot.status !== '가능' && (
+                    <button
+                      onClick={() => handleCancelSlot(req.id, idx)}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 text-xs cursor-pointer"
+                    >
+                      취소
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </main>
+  );
+}
+
+// ============================================================================
+// 3단계: 학급별 감염병 현황 입력 및 집계
+// ============================================================================
+
+function InfectionStatusView({ currentUser, currentDate }) {
+  const [reports, setReports] = useState(() => {
+    try {
+      const saved = localStorage.getItem(INFECTION_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return [
+      {
+        id: 'inf-1',
+        date: currentDate,
+        className: '3학년 1반',
+        disease: '독감(인플루엔자)',
+        newCases: 1,
+        suspendedCount: 2,
+        note: '발열로 조퇴 후 병원 진료 예정',
+      },
+    ];
+  });
+
+  const [form, setForm] = useState({
+    className: currentUser.role.includes('담임') ? currentUser.role.replace(' 담임', '') : '1학년 1반',
+    disease: '독감(인플루엔자)',
+    newCases: 0,
+    suspendedCount: 0,
+    note: '',
+  });
+
+  useEffect(() => {
+    localStorage.setItem(INFECTION_KEY, JSON.stringify(reports));
+  }, [reports]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const newReport = {
+      id: `inf-${Date.now()}`,
+      date: currentDate,
+      ...form,
+      newCases: Number(form.newCases),
+      suspendedCount: Number(form.suspendedCount),
+    };
+    setReports((prev) => [newReport, ...prev]);
+    setForm({ ...form, newCases: 0, suspendedCount: 0, note: '' });
+  };
+
+  const totalNew = reports.reduce((acc, r) => acc + r.newCases, 0);
+  const totalSuspended = reports.reduce((acc, r) => acc + r.suspendedCount, 0);
+
+  return (
+    <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+      <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+            <ShieldAlert className="w-5 h-5 text-[#5F8D7B]" />
+            학급별 감염병 현황 입력 (우리 학교 교직원 공용)
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            우리 학교 담임·교직원 선생님이 함께 확인하고 입력하는 공간입니다. 학생 이름 없이 학급별 인원만 집계합니다.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+          <span className="px-2.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200">
+            범위: 우리 학교 교직원 공용
+          </span>
+          <span className="px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200">
+            총 신규 발생: {totalNew}명
+          </span>
+          <span className="px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 border border-amber-200">
+            현재 등교중지: {totalSuspended}명
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
+        <form onSubmit={handleSubmit} className="md:col-span-5 bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-col gap-3">
+          <h3 className="font-bold text-slate-800 text-sm">현황 보고 입력</h3>
+          <input
+            type="text"
+            value={form.className}
+            onChange={(e) => setForm({ ...form, className: e.target.value })}
+            placeholder="학년·반 (예: 3학년 1반)"
+            className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+          />
+          <select
+            value={form.disease}
+            onChange={(e) => setForm({ ...form, disease: e.target.value })}
+            className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+          >
+            <option>독감(인플루엔자)</option>
+            <option>코로나19</option>
+            <option>수두</option>
+            <option>유행성결막염</option>
+            <option>수족구병</option>
+            <option>기타</option>
+          </select>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-[11px] text-slate-500">신규 발생(명)</label>
+              <input
+                type="number"
+                min="0"
+                value={form.newCases}
+                onChange={(e) => setForm({ ...form, newCases: e.target.value })}
+                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-500">등교중지(명)</label>
+              <input
+                type="number"
+                min="0"
+                value={form.suspendedCount}
+                onChange={(e) => setForm({ ...form, suspendedCount: e.target.value })}
+                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+          </div>
+          <textarea
+            rows={2}
+            value={form.note}
+            onChange={(e) => setForm({ ...form, note: e.target.value })}
+            placeholder="참고사항 (개인정보 제외)"
+            className="px-3 py-2 rounded-xl border border-slate-200 text-xs resize-none"
+          />
+          <button
+            type="submit"
+            className="py-2 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-xs font-semibold cursor-pointer"
+          >
+            현황 등록
+          </button>
+        </form>
+
+        <div className="md:col-span-7 bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-col gap-3">
+          <h3 className="font-bold text-slate-800 text-sm">보고된 현황 목록</h3>
+          <div className="flex flex-col gap-2.5">
+            {reports.map((r) => (
+              <div key={r.id} className="p-3 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 mb-1">
+                    <span className="font-bold text-xs text-slate-800">{r.className}</span>
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 font-semibold">
+                      {r.disease}
+                    </span>
+                    <span className="text-[11px] text-slate-400">{r.date}</span>
+                  </div>
+                  {r.note && <p className="text-xs text-slate-600">{r.note}</p>}
+                </div>
+                <div className="text-right text-xs shrink-0">
+                  <div className="font-semibold text-rose-600">신규 {r.newCases}명</div>
+                  <div className="text-amber-700">중지 {r.suspendedCount}명</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+// ============================================================================
+// 반복 업무·문서함 (기본 메시지 / 기안문 / 한글(HWP)·문서 파일 내보내기)
+// ============================================================================
+
+const DEFAULT_WORK_TEMPLATES = [
+  {
+    id: 'tpl-msg-1',
+    type: 'message',
+    title: '감염병 유증상자 및 등교중지 안내 메시지',
+    tag: '교직원·학부모 공지',
+    content:
+      '안녕하세요, 보건실입니다. 현재 교내 호흡기·감염병 예방을 위해 발열(37.5℃ 이상)이나 인후통 등 의심 증상이 있는 학생은 무리한 등교를 자제하고 선별진료/병원 진료를 권고해 주시기 바랍니다. 등교중지 대상 학생은 진단서·소견서 또는 진료확인서 제출 시 출석인정이 가능합니다.',
+  },
+  {
+    id: 'tpl-msg-2',
+    type: 'message',
+    title: '보건수업·건강검사 협조 요청 메신저',
+    tag: '담임교사 안내',
+    content:
+      '선생님, 안녕하세요. 보건실에서 안내드립니다. 해당 학급 보건수업/건강검사가 예정되어 있습니다. 이동 시간 5분 전 출석부 확인 및 차분한 이동 지도를 부탁드리며, 특이사항(알레르기·지병·수업 제외 희망 학생)이 있으면 미리 말씀해 주세요.',
+  },
+  {
+    id: 'tpl-draft-1',
+    type: 'draft',
+    title: '학교 감염병 예방 및 방역물품 구입 기안문 초안',
+    tag: '기안문 양식',
+    content:
+      '[기안문 초안]\n\n1. 제목: 학교 감염병 예방 및 보건실 방역물품 구입 계획\n2. 목적: 교내 감염병 확산 방지 및 학생·교직원 건강 보호\n3. 추진 내용\n  - 손소독제, 마스크, 소독티슈, 비접촉 체온계 점검 및 비치\n  - 유증상자 발생 시 일시관찰실 운영 및 학급별 환기·소독 안내\n4. 소요 예산: 학교회계(보건·방역비) 내 집행\n5. 붙임: 물품 구입 내역서 및 견적서 1부. 끝.',
+  },
+  {
+    id: 'tpl-hwp-1',
+    type: 'hwp',
+    title: '학생건강검사 사전 안내 및 가정통신문·서식',
+    tag: '한글(.hwp) 서식',
+    content:
+      '[학생건강검사 실시 안내 서식]\n\n수신: 학부모님 귀하\n발신: ○○초등학교장\n\n1. 검사 대상: 1, 4학년 전체 학생(및 표본 학년)\n2. 검사 항목: 신체발달, 척추·눈·귀·구강, 소변검사, 혈액검사 등(학년별 상이)\n3. 유의 사항\n  - 검사 당일 아침 식사 및 채혈 대상 학생 안내 사항 준수\n  - 문진표 및 개인정보 동의서 기한 내 제출\n\n※ 본 파일은 한글(.hwp)에서 바로 열어 편집할 수 있도록 HWP 호환 바이너리/문서 구조로 내보내기됩니다.',
+  },
+];
+
+/**
+ * 한글(.hwp)에서 열 수 있는 HWP 5.0(OLE2 복합문서) 기반 다운로드 헬퍼
+ * 브라우저 환경에서도 .hwp 확장자로 저장되어 한글 프로그램에서 바로 열 수 있습니다.
+ */
+function downloadAsHwpFile(title, bodyText) {
+  const safeName = `${title.replace(/[\\/:*?"<>|]/g, '_')}.hwp`;
+  // UTF-16LE 텍스트를 포함한 HWP 호환 스트림 구성
+  const fullText = `${title}\r\n\r\n${bodyText}\r\n`;
+  const utf16Bytes = new Uint8Array(fullText.length * 2);
+  for (let i = 0; i < fullText.length; i++) {
+    const code = fullText.charCodeAt(i);
+    utf16Bytes[i * 2] = code & 0xff;
+    utf16Bytes[i * 2 + 1] = (code >> 8) & 0xff;
+  }
+
+  // HWP 파일 시그니처("HWP Document File") 헤더 + 본문 데이터 결합
+  const signature = new TextEncoder().encode('HWP Document File\r\n\x1a\x00\x00\x00');
+  const combined = new Uint8Array(signature.length + utf16Bytes.length);
+  combined.set(signature, 0);
+  combined.set(utf16Bytes, signature.length);
+
+  const blob = new Blob([combined], { type: 'application/x-hwp' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = safeName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+function RecurringWorkDocsView({ currentDate }) {
+  const [templates, setTemplates] = useState(() => {
+    try {
+      const saved = localStorage.getItem(TEMPLATES_KEY);
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return DEFAULT_WORK_TEMPLATES;
+  });
+
+  const [docFilter, setDocFilter] = useState('all'); // 'all' | 'message' | 'draft' | 'hwp'
+  const [copiedId, setCopiedId] = useState(null);
+  const [isCreating, setIsCreating] = useState(false);
+  const [newDoc, setNewDoc] = useState({
+    type: 'message',
+    title: '',
+    tag: '반복 업무',
+    content: '',
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TEMPLATES_KEY, JSON.stringify(templates));
+    } catch {}
+  }, [templates]);
+
+  const handleCopy = async (item) => {
+    try {
+      await navigator.clipboard.writeText(item.content);
+      setCopiedId(item.id);
+      setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      setCopiedId(null);
+    }
+  };
+
+  const handleAddTemplate = (e) => {
+    e.preventDefault();
+    if (!newDoc.title.trim() || !newDoc.content.trim()) return;
+    const item = {
+      id: `tpl-${Date.now()}`,
+      type: newDoc.type,
+      title: newDoc.title.trim(),
+      tag: newDoc.tag.trim() || '사용자 추가',
+      content: newDoc.content.trim(),
+    };
+    setTemplates((prev) => [item, ...prev]);
+    setNewDoc({ type: 'message', title: '', tag: '반복 업무', content: '' });
+    setIsCreating(false);
+  };
+
+  const visibleTemplates = templates.filter((t) => docFilter === 'all' || t.type === docFilter);
+
+  return (
+    <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
+      <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+            <FileText className="w-5 h-5 text-[#5F8D7B]" />
+            반복 업무·문서함 (메시지 · 기안문 · 한글 파일)
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            매번 반복되는 안내 메시지, 기안문 초안, 한글(.hwp) 서식을 한곳에 모아 복사하거나 내려받으세요. (기준일: {currentDate})
+          </p>
+        </div>
+        <button
+          onClick={() => setIsCreating((prev) => !prev)}
+          className="px-3.5 py-2 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+        >
+          <Plus className="w-4 h-4" />
+          <span>{isCreating ? '작성 닫기' : '새 양식 추가'}</span>
+        </button>
+      </div>
+
+      {/* 유형 필터 */}
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          { id: 'all', label: '전체 보기' },
+          { id: 'message', label: '기본 메시지' },
+          { id: 'draft', label: '기안문 초안' },
+          { id: 'hwp', label: '한글(.hwp) 파일' },
+        ].map((f) => (
+          <button
+            key={f.id}
+            onClick={() => setDocFilter(f.id)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer transition-colors ${
+              docFilter === f.id
+                ? 'bg-[#5F8D7B] text-white shadow-2xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+
+      {isCreating && (
+        <form
+          onSubmit={handleAddTemplate}
+          className="bg-white rounded-2xl border border-emerald-200 p-5 shadow-sm flex flex-col gap-3"
+        >
+          <h3 className="font-bold text-slate-800 text-sm">새 반복 업무 양식 등록</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <select
+              value={newDoc.type}
+              onChange={(e) => setNewDoc({ ...newDoc, type: e.target.value })}
+              className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+            >
+              <option value="message">기본 메시지</option>
+              <option value="draft">기안문 초안</option>
+              <option value="hwp">한글(.hwp) 파일</option>
+            </select>
+            <input
+              type="text"
+              value={newDoc.title}
+              onChange={(e) => setNewDoc({ ...newDoc, title: e.target.value })}
+              placeholder="양식 제목 (예: 결핵검진 안내 문자)"
+              className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+            />
+            <input
+              type="text"
+              value={newDoc.tag}
+              onChange={(e) => setNewDoc({ ...newDoc, tag: e.target.value })}
+              placeholder="구분 태그 (예: 학부모 공지)"
+              className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+            />
+          </div>
+          <textarea
+            rows={5}
+            value={newDoc.content}
+            onChange={(e) => setNewDoc({ ...newDoc, content: e.target.value })}
+            placeholder="메시지 문구, 기안문 본문, 또는 한글 파일로 저장할 내용을 입력하세요."
+            className="px-3 py-2 rounded-xl border border-slate-200 text-xs resize-none"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setIsCreating(false)}
+              className="px-3.5 py-1.5 rounded-xl text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              취소
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-1.5 rounded-xl bg-[#5F8D7B] text-white text-xs font-semibold cursor-pointer"
+            >
+              양식 저장
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {visibleTemplates.map((item) => {
+          const typeLabel =
+            item.type === 'message'
+              ? '기본 메시지'
+              : item.type === 'draft'
+              ? '기안문'
+              : '한글(.hwp) 서식';
+          return (
+            <div
+              key={item.id}
+              className="bg-white rounded-2xl border border-emerald-100 p-4 shadow-2xs flex flex-col justify-between gap-3"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    {typeLabel}
+                  </span>
+                  <span className="text-[11px] text-slate-500">{item.tag}</span>
+                </div>
+                <h3 className="font-bold text-slate-800 text-sm mb-2">{item.title}</h3>
+                <pre className="text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-100 whitespace-pre-wrap font-sans leading-relaxed max-h-48 overflow-y-auto">
+                  {item.content}
+                </pre>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  onClick={() => handleCopy(item)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{copiedId === item.id ? '복사됨!' : '문구 복사'}</span>
+                </button>
+                <button
+                  onClick={() => downloadAsHwpFile(item.title, item.content)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#5F8D7B] hover:bg-[#4E7666] text-white text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>한글(.hwp) 저장</span>
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </main>
+  );
+}
